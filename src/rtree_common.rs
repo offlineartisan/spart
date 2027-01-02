@@ -61,6 +61,47 @@ pub fn compute_group_mbr<E: EntryAccess>(entries: &[E]) -> Option<E::BV> {
     Some(iter.fold(first, |acc, entry| acc.union(entry.mbr())))
 }
 
+/// Packs entries bottom-up into a uniformly deep tree in linear time.
+///
+/// Every node on a level is filled to `max_entries` before the next is started (the last node of a
+/// level takes the remainder), and each level records whether its nodes are leaves, so leaf entries
+/// only ever land in leaf nodes.
+pub fn pack_entries<E, N, MakeNode, MakeParent>(
+    mut level: Vec<E>,
+    max_entries: usize,
+    mut make_node: MakeNode,
+    mut make_parent: MakeParent,
+) -> N
+where
+    E: EntryAccess<Node = N>,
+    N: NodeAccess<Entry = E>,
+    MakeNode: FnMut(Vec<E>, bool) -> N,
+    MakeParent: FnMut(E::BV, Box<N>) -> E,
+{
+    let mut level_is_leaf = true;
+    if max_entries == 0 {
+        return make_node(level, level_is_leaf);
+    }
+
+    while level.len() > max_entries {
+        let mut parents = Vec::with_capacity(level.len().div_ceil(max_entries));
+        let mut iter = level.into_iter();
+        while iter.len() > 0 {
+            let take = iter.len().min(max_entries);
+            let mut chunk = Vec::with_capacity(take);
+            chunk.extend(iter.by_ref().take(take));
+            let child = make_node(chunk, level_is_leaf);
+            if let Some(mbr) = compute_group_mbr(child.entries()) {
+                parents.push(make_parent(mbr, Box::new(child)));
+            }
+        }
+        level = parents;
+        level_is_leaf = false;
+    }
+
+    make_node(level, level_is_leaf)
+}
+
 /// Generic range search on a node.
 ///
 /// Dispatch is on the *entry* kind rather than on `NodeAccess::is_leaf`, so a search can never
@@ -779,5 +820,67 @@ mod tests {
         assert!(c_one > c_inf);
         assert!(c_inf > c_nan);
         assert!(c_inf > c_neg_nan);
+    }
+
+    #[test]
+    fn test_pack_entries_preserves_order_chunks_and_levels() {
+        fn collect_leaf_ids(node: &TestNode, out: &mut Vec<i32>) {
+            for entry in &node.entries {
+                if let Some(obj) = &entry.obj {
+                    out.push(obj.id);
+                } else if let Some(child) = &entry.child {
+                    collect_leaf_ids(child, out);
+                }
+            }
+        }
+
+        for count in [0usize, 1, 3, 4, 5, 16, 17, 65] {
+            let entries: Vec<TestEntry> = (0..count as i32).map(obj_entry).collect();
+            let root = pack_entries(
+                entries,
+                4,
+                |chunk, is_leaf| TestNode {
+                    entries: chunk,
+                    is_leaf,
+                },
+                |mbr, child| TestEntry {
+                    mbr,
+                    obj: None,
+                    child: Some(child),
+                },
+            );
+            let reachable = assert_structure(&root, 4, None, &format!("pack count={count}"));
+            assert_eq!(reachable, count);
+
+            let expected_height = match count {
+                0..=4 => 0,
+                5..=16 => 1,
+                17..=64 => 2,
+                _ => 3,
+            };
+            assert_eq!(node_height(&root), expected_height);
+
+            let mut ids = Vec::new();
+            collect_leaf_ids(&root, &mut ids);
+            let expected_ids: Vec<i32> = (0..count as i32).collect();
+            assert_eq!(ids, expected_ids);
+        }
+
+        // Defensive guard: max_entries == 0 terminates and keeps entries intact.
+        let root = pack_entries(
+            vec![obj_entry(7), obj_entry(8)],
+            0,
+            |chunk, is_leaf| TestNode {
+                entries: chunk,
+                is_leaf,
+            },
+            |mbr, child| TestEntry {
+                mbr,
+                obj: None,
+                child: Some(child),
+            },
+        );
+        assert!(root.is_leaf);
+        assert_eq!(root.entries.len(), 2);
     }
 }

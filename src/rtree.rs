@@ -40,7 +40,8 @@ use crate::rtree_common::check_structure as common_check_structure;
 use crate::rtree_common::{
     KnnCandidate, compute_group_mbr as common_compute_group_mbr,
     delete_entry as common_delete_entry, node_height as common_node_height,
-    search_node as common_search_node, search_node_radius as common_search_node_radius,
+    pack_entries as common_pack_entries, search_node as common_search_node,
+    search_node_radius as common_search_node_radius,
 };
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize};
@@ -375,37 +376,17 @@ impl<T: BoundedObject> RTree<T> {
 
 /// Packs entries bottom-up into a uniformly deep tree.
 ///
-/// Every node on a level is filled to `max_entries` before the next is started (the last node of a
-/// level takes the remainder), and each level records whether its nodes are leaves, so leaf entries
-/// only ever land in leaf nodes.
+/// Delegates to [`common_pack_entries`] so both R-tree variants share one linear-time packing pass.
 fn pack_entries<T: BoundedObject>(entries: Vec<RTreeEntry<T>>, max_entries: usize) -> RTreeNode<T> {
-    let mut level = entries;
-    let mut level_is_leaf = true;
-
-    while level.len() > max_entries {
-        let mut parents = Vec::with_capacity(level.len().div_ceil(max_entries));
-        let mut remaining = level;
-        while !remaining.is_empty() {
-            let take = remaining.len().min(max_entries);
-            let child = RTreeNode {
-                entries: remaining.drain(..take).collect(),
-                is_leaf: level_is_leaf,
-            };
-            if let Some(mbr) = common_compute_group_mbr(&child.entries) {
-                parents.push(RTreeEntry::Node {
-                    mbr,
-                    child: Box::new(child),
-                });
-            }
-        }
-        level = parents;
-        level_is_leaf = false;
-    }
-
-    RTreeNode {
-        entries: level,
-        is_leaf: level_is_leaf,
-    }
+    common_pack_entries(
+        entries,
+        max_entries,
+        |chunk, is_leaf| RTreeNode {
+            entries: chunk,
+            is_leaf,
+        },
+        |mbr, child| RTreeEntry::Node { mbr, child },
+    )
 }
 
 /// Picks the child of `node` whose MBR needs the least enlargement to cover `mbr`, breaking ties
@@ -1156,5 +1137,34 @@ mod tests {
             height: 5.0,
         };
         assert!(tree.range_search_bbox(&nan_box).is_empty());
+    }
+
+    #[test]
+    fn test_insert_bulk_exact_chunk_boundaries() {
+        for count in [0usize, 1, 2, 4, 5, 16, 17, 65] {
+            let points: Vec<Point2D<usize>> = (0..count)
+                .map(|i| Point2D::new(i as f64, (i * 2) as f64, Some(i)))
+                .collect();
+            let mut tree: RTree<Point2D<usize>> = RTree::new(4).unwrap();
+            tree.insert_bulk(points);
+            assert_eq!(tree.len(), count);
+            let reachable = assert_structure(
+                &tree.root,
+                tree.max_entries,
+                None,
+                &format!("rtree bulk count={count}"),
+            );
+            assert_eq!(reachable, count);
+            let expected_height = match count {
+                0..=4 => 0,
+                5..=16 => 1,
+                17..=64 => 2,
+                _ => 3,
+            };
+            assert_eq!(
+                crate::rtree_common::node_height(&tree.root),
+                expected_height
+            );
+        }
     }
 }

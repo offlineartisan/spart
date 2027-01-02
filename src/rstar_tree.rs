@@ -40,7 +40,8 @@ use crate::rtree_common::check_structure as common_check_structure;
 use crate::rtree_common::{
     KnnCandidate, compute_group_mbr as common_compute_group_mbr,
     delete_entry as common_delete_entry, node_height as common_node_height,
-    search_node as common_search_node, search_node_radius as common_search_node_radius,
+    pack_entries as common_pack_entries, search_node as common_search_node,
+    search_node_radius as common_search_node_radius,
 };
 use ordered_float::OrderedFloat;
 #[cfg(feature = "serde")]
@@ -404,7 +405,8 @@ impl<T: BoundedObject> RStarTree<T> {
                 })
                 .collect();
             // Packing follows the entry order, so a spatial sort keeps the packed MBRs tight.
-            sort_by_center(&mut entries, 0);
+            // Cache the center key once per entry instead of recomputing it on every comparison.
+            entries.sort_by_cached_key(|entry| TotalF64(entry.mbr().center(0).unwrap_or(0.0)));
             self.len += entries.len();
             self.root = pack_entries(entries, self.max_entries);
         } else {
@@ -435,38 +437,20 @@ struct InsertState<T: BoundedObject> {
 
 /// Packs entries bottom-up into a uniformly deep tree.
 ///
-/// Each level records whether its nodes are leaves, so leaf entries only ever land in leaf nodes.
+/// Delegates to [`common_pack_entries`] so both R-tree variants share one linear-time packing pass.
 fn pack_entries<T: BoundedObject>(
     entries: Vec<RStarTreeEntry<T>>,
     max_entries: usize,
 ) -> RStarTreeNode<T> {
-    let mut level = entries;
-    let mut level_is_leaf = true;
-
-    while level.len() > max_entries {
-        let mut parents = Vec::with_capacity(level.len().div_ceil(max_entries));
-        let mut remaining = level;
-        while !remaining.is_empty() {
-            let take = remaining.len().min(max_entries);
-            let child = RStarTreeNode {
-                entries: remaining.drain(..take).collect(),
-                is_leaf: level_is_leaf,
-            };
-            if let Some(mbr) = common_compute_group_mbr(&child.entries) {
-                parents.push(RStarTreeEntry::Node {
-                    mbr,
-                    child: Box::new(child),
-                });
-            }
-        }
-        level = parents;
-        level_is_leaf = false;
-    }
-
-    RStarTreeNode {
-        entries: level,
-        is_leaf: level_is_leaf,
-    }
+    common_pack_entries(
+        entries,
+        max_entries,
+        |chunk, is_leaf| RStarTreeNode {
+            entries: chunk,
+            is_leaf,
+        },
+        |mbr, child| RStarTreeEntry::Node { mbr, child },
+    )
 }
 
 /// Recomputes an entry's MBR from the child it points at.
@@ -475,6 +459,30 @@ fn refresh_mbr<T: BoundedObject>(entry: &mut RStarTreeEntry<T>) {
         if let Some(new_mbr) = common_compute_group_mbr(&child.entries) {
             *mbr = new_mbr;
         }
+    }
+}
+
+/// Wrapper around `f64` ordering values with [`f64::total_cmp`] for cached-key sorting.
+#[derive(Clone, Copy)]
+struct TotalF64(f64);
+
+impl PartialEq for TotalF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0).is_eq()
+    }
+}
+
+impl Eq for TotalF64 {}
+
+impl PartialOrd for TotalF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TotalF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
     }
 }
 
@@ -1271,5 +1279,49 @@ mod tests {
         let expected_finite = points.iter().filter(|p| !p.x.is_nan()).count();
         assert_eq!(bulk.range_search_bbox(&query).len(), expected_finite);
         assert_eq!(inc.range_search_bbox(&query).len(), expected_finite);
+    }
+
+    #[test]
+    fn test_insert_bulk_preserves_stable_total_order_and_ties() {
+        fn collect_leaf_data<T: Copy + std::fmt::Debug + Clone>(
+            node: &RStarTreeNode<Point2D<T>>,
+            out: &mut Vec<T>,
+        ) {
+            for entry in &node.entries {
+                match entry {
+                    RStarTreeEntry::Leaf { object, .. } => {
+                        if let Some(d) = object.data {
+                            out.push(d);
+                        }
+                    }
+                    RStarTreeEntry::Node { child, .. } => collect_leaf_data(child, out),
+                }
+            }
+        }
+
+        // Unsorted points with equal x-coordinates, -0.0 vs +0.0, and NaN.
+        let points = vec![
+            Point2D::new(5.0, 0.0, Some(0)),
+            Point2D::new(0.0, 1.0, Some(1)),
+            Point2D::new(f64::NAN, 2.0, Some(2)),
+            Point2D::new(-0.0, 3.0, Some(3)),
+            Point2D::new(5.0, 4.0, Some(4)),
+            Point2D::new(-2.0, 5.0, Some(5)),
+            Point2D::new(5.0, 6.0, Some(6)),
+            Point2D::new(0.0, 7.0, Some(7)),
+            Point2D::new(-2.0, 8.0, Some(8)),
+        ];
+
+        let mut tree: RStarTree<Point2D<usize>> = RStarTree::new(2).unwrap();
+        tree.insert_bulk(points);
+        assert_eq!(assert_structure(&tree.root, 2, None, "rstar bulk ties"), 9);
+        assert_eq!(tree.height(), 4);
+
+        // `center(0)` computes `x + width / 2.0`, so `-0.0 + 0.0` yields `+0.0` and ties with
+        // `+0.0`. `f64::total_cmp` orders `-2.0 < +0.0 < 5.0 < +NaN`, and stable sorting keeps
+        // tied points in their original input order.
+        let mut order = Vec::new();
+        collect_leaf_data(&tree.root, &mut order);
+        assert_eq!(order, vec![5, 8, 1, 3, 7, 0, 4, 6, 2]);
     }
 }
